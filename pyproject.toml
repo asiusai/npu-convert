@@ -1,0 +1,10 @@
+[project]
+name = "npu-convert"
+version = "0.1.0"
+description = "Convert and quantize openpilot models for the Asius Hexagon NPU"
+requires-python = ">=3.12"
+dependencies = [
+  "numpy",
+  "onnx",
+  "torch",
+]
