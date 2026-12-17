@@ -36,4 +36,4 @@ python compile_npu.py dmonitoring_model.onnx monitoring_calibration.npz ../openp
 - `compile_npu.py`: ONNX parser, GELU tables, `monitoring.safetensors` exporter, and shared `publish()` helper.
 - `calibrate.py`: calibration range and bias-correction builder for `monitoring.safetensors`.
 - `export_images.py`: extracts warped driving windows, drives, and driver-camera frames from recorded segments (runs in openpilot's Python environment).
-- `big/`: PyTorch GPU pipeline for the big driving model (ConvNeXt vision encoder + temporal policy transformers + output heads).
+- `big/`: PyTorch GPU pipeline for the big driving model (ConvNeXt vision encoder with dense scale search, DSP-scale refinement, and per-row CV ridge compensation; temporal policy transformers with `pz=1.0`, multi-window peaks, residual compensation, and final-token bias correction; sequential output-head quantization with cyclic coordinate descent).

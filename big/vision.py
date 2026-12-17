@@ -1,4 +1,4 @@
-"""Build the integer vision network layer by layer: writes vision.pt. Needs ranges.pt and policy.pt, 2048 calibration images and 12 GB of GPU memory."""
+"""Build the integer vision network layer by layer: writes vision.pt. Needs ranges.pt and policy.pt, 3584 calibration images and 16 GB of GPU memory."""
 
 import copy, sys, time
 import torch
@@ -54,8 +54,8 @@ class Builder:
   # Layers with 16-bit weights: WIDE as twice the inputs, DOUBLE as two passes of the matrix engine
   WIDE, DOUBLE = ('stem', 'stages.1.downsample', 'stages.2.downsample', 'head'), ('stages.0.blocks',)
 
-  def __init__(self, big, ranges, feature_step, margin=1.4, pz=0.5, span=512, codes=4000, log=print, bs=32):
-    self.m, self.margin, self.pz, self.log, self.bs, self.span, self.codes, self.feature_step = (
+  def __init__(self, big, ranges, feature_step, margin=1.4, pz=0.5, span=512, codes=4000, step_rounds=800, log=print, bs=32):
+    self.m, self.margin, self.pz, self.log, self.bs, self.span, self.codes, self.step_rounds, self.feature_step = (
       big,
       margin,
       pz,
@@ -63,6 +63,7 @@ class Builder:
       bs,
       span,
       codes,
+      step_rounds,
       feature_step,
     )
     self.r = {k: {a: b.to(big.d) for a, b in v.items()} for k, v in ranges.items()}
@@ -82,7 +83,11 @@ class Builder:
       start = start * (low / start).max()
       W = self.m.w[name.removesuffix('norm') + 'mlp.fc1.weight']
       fine = any(k in name for k in self.DOUBLE)  # 16-bit weights
-      step = start.clamp(min=low, max=low * 32767 / self.codes) if fine else best_steps((W * g).abs(), o['variance'], low, low * 32767 / self.codes, start)
+      step = (
+        start.clamp(min=low, max=low * 32767 / self.codes)
+        if fine
+        else best_steps((W * g).abs(), o['variance'], low, low * 32767 / self.codes, start, rounds=self.step_rounds)
+      )
       step = step.clamp(min=step.max() / self.span)
     return norm(step, (o['peak'] / step).max() * self.margin / 32767, i['invsd'], i['high'], i['low'])
 
@@ -104,15 +109,24 @@ class Builder:
     if learn:
       both = copy.copy(M).join(other)
       M.done(), other.done()
-      best, damp = 0, None
-      for k in (1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 0.3, 1, 3):
-        D = solve(M.C, M.H, k)
-        if (score := (((D @ other.H) * D).sum() - 2 * (D * other.C).sum()).item()) < best:
-          best, damp = score, k
+      scores, valid_damps = [torch.zeros(len(K), device=K.device)], []
+      for k in (1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 0.3, 1.0, 3.0, 10.0):
+        try:
+          D = solve(M.C, M.H, k)
+        except torch._C._LinAlgError:
+          continue
+        valid_damps.append(k)
+        scores.append(((D @ other.H) * D).sum(1) - 2 * (D * other.C).sum(1))
+      best_idx = torch.stack(scores).argmin(0)
       M = both.done()
-      if damp:
-        D = solve(M.C, M.H, damp)
-        K, bias = K + D, bias - D @ M.mean + (M.se / M.n).float()
+      D_all = torch.zeros_like(K)
+      for idx, k in enumerate(valid_damps, 1):
+        mask = best_idx == idx
+        if mask.any():
+          D_all[mask] = solve(M.C[mask], M.H, k)
+      mean_e = (M.se / M.n).float()
+      K = K + D_all
+      bias = bias - D_all @ M.mean + torch.where(best_idx > 0, mean_e, torch.zeros_like(mean_e))
     else:
       M.done()
     two = any(k in name for k in self.DOUBLE)
@@ -120,9 +134,7 @@ class Builder:
     self.layers[name] = L
     n = 0
     s = 0
-    for j, (d, t) in enumerate(stream()):
-      if j % 2:
-        continue
+    for d, t in stream():
       t = t / L.step + zero
       ok = t > -32767
       s = s + ((L.run(d) - t) * ok).flatten(0, -2).sum(0).double()
@@ -208,8 +220,7 @@ class Builder:
       nm = self.steps(nn)
       dw = depthwise(w[e + name + 'conv_dw.weight'], w[e + name + 'conv_dw.bias'], sx, nm.step)
       fdw = lambda q: m.depthwise(e + name + 'conv_dw', X[q].reshape(-1, h, v, C)).flatten(1, 2)
-      some = parts[::2]
-      er = sum((dw.run(D[q].float(), h, v) - fdw(q) / nm.step).sum((0, 1)).double() for q in some) / sum(len(D[q]) for q in some) / (h * v)
+      er = sum((dw.run(D[q].float(), h, v) - fdw(q) / nm.step).sum((0, 1)).double() for q in parts) / n / (h * v)
       dw.bias = dw.bias - torch.round(er * 2.0**dw.shift).float()
       self.layers[name + 'conv_dw'], self.layers[name + 'norm'] = dw, nm
       ni = lambda q: nm.run(dw.run(D[q].float(), h, v))
@@ -229,7 +240,10 @@ class Builder:
       low = 2.0**-p
       fine = any(k in fc2 for k in self.DOUBLE)
       e2 = r['lin.' + fc2]['variance'][order].clamp(min=1e-9)
-      ge = gelu(p, low.clamp(min=2.0**-11) if fine else best_steps(W2.abs(), e2, low, low.clamp(min=2.0**-8), low.clamp(min=2.0**-11), 3 * 127**2))
+      ge = gelu(
+        p,
+        low.clamp(min=2.0**-11) if fine else best_steps(W2.abs(), e2, low, low.clamp(min=2.0**-8), low.clamp(min=2.0**-11), 3 * 127**2, rounds=self.step_rounds),
+      )
       self.layers[name + 'gelu'] = ge
       gi = lambda q: ge.run(L1.run(ni(q)))
       bf = lambda q: m.product(F.gelu(m.product(nf(q), W, B)), W2, B2)
@@ -278,6 +292,6 @@ def evaluate(m, L, paths):
 if __name__ == '__main__':
   with torch.no_grad():
     m = Big(device=sys.argv[1] if len(sys.argv) > 1 else 'cuda:0')
-    L = Builder(m, torch.load('ranges.pt'), torch.load('policy.pt', weights_only=False, map_location='cpu')['feature_step']).build(calibration_images(2048))
+    L = Builder(m, torch.load('ranges.pt'), torch.load('policy.pt', weights_only=False, map_location='cpu')['feature_step']).build(calibration_images(3584))
     torch.save(L, 'vision.pt')
     evaluate(m, L, files('test'))

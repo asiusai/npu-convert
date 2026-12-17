@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 from openpilot.common.transformations.camera import _os_config, _os_fisheye
 from openpilot.common.transformations.model import DM_INPUT_SIZE, dmonitoringmodel_intrinsics, get_warp_matrix
-from openpilot.selfdrive.npu.hexagon_model import _Warp
+from openpilot.selfdrive.npu.hexagon_model import CameraSampler
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 WIDTH, HEIGHT = _os_fisheye.width, _os_fisheye.height
@@ -93,7 +93,7 @@ def planes(segment, numbers, uncalibrated):
   for c, (letter, camera) in enumerate((('f', _os_config.narrow_road), ('e', _os_config.wide_road))):
     if (path := video(segment, letter)) is None:
       return None
-    found, sampler = frames(path, set(numbers)), _Warp(WIDTH, HEIGHT)
+    found, sampler = frames(path, set(numbers)), CameraSampler(WIDTH, HEIGHT)
     transform = get_warp_matrix(rpy, camera.intrinsics, c == 1).astype(np.float32)
     for i, number in enumerate(numbers):
       if number not in found:

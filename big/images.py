@@ -32,7 +32,7 @@ def calibration_images(count):
     order = rng.permutation(len(paths))
     for k in range(count):
       planes, turn = np.load(paths[order[k % len(paths)]])['planes'], k // len(paths)
-      i, j = turn % len(planes), 8 - 5 * (turn // len(planes))
+      i, j = turn % len(planes), (8 - 3 * (turn // len(planes))) % 9
       out[k] = np.stack([planes[i, j], planes[i, j + 1]], 1).reshape(24, 128, 256)
     np.save(path, out[np.argsort(np.arange(count) % len(paths), kind='stable')])
   return torch.from_numpy(np.load(path))

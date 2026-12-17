@@ -110,7 +110,32 @@ class Matrix:
     return (y.clamp(0, 65535) - 32768).float().reshape(*shape, -1)
 
 
-SCALES = (1.0, 0.92, 0.84, 0.76, 0.68, 0.6)
+SCALES = tuple(round(1.0 - 0.03 * i, 3) for i in range(19))
+
+
+def nearest_dsp_scale(value):
+  """Round a positive multiplier to the nearest representable DSP scale 2^e * (1 + m/1024)."""
+  v = value.clamp(min=2.0**-22)
+  e = torch.floor(torch.log2(v))
+  m = torch.round((v / 2.0**e - 1) * 1024)
+  e = torch.where(m == 1024, e + 1, e)
+  m = torch.where(m == 1024, torch.zeros_like(m), m)
+  return 2.0**e * (1 + m / 1024)
+
+
+def cd_refine(K, H, Q, scale, lo=-128, hi=127, iters=5):
+  """Cyclic coordinate descent on int8 weights Q minimizing (K - Q scale) H (K - Q scale)^T."""
+  n = K.shape[1]
+  inv_ds = (1.0 / H.diag().clamp(min=1e-12))[None, :] / scale[:, None]
+  R = (K - Q * scale[:, None]) @ H
+  for _ in range(iters):
+    for j in range(n):
+      q_old = Q[:, j]
+      q_new = (q_old + R[:, j] * inv_ds[:, j]).round().clamp(lo, hi)
+      dq = q_new - q_old
+      Q[:, j] = q_new
+      R.addr_(dq * scale, H[j], alpha=-1.0)
+  return Q
 
 
 def rounded(K, H, tries, damp=1e-3):
@@ -135,8 +160,18 @@ def matrix(K, bias, step_out, H, mean, bits16=False, zero_out=0.0):
     m.q = torch.cat([hi, (q - 256 * hi).clamp(-128, 127)], 1)
     eff = q / 256
   else:
-    m.q, r = rounded(K, H, [(up(S * c).clamp(min=2.0**-22) * step_out).float() for c in SCALES])
-    S, eff = (r.double() / step_out), m.q
+    q, r = rounded(K, H, [(up(S * c).clamp(min=2.0**-22) * step_out).float() for c in SCALES])
+    for _ in range(2):
+      Hq = q @ H
+      r_opt = ((K * Hq).sum(1) / (q * Hq).sum(1).clamp(min=1e-20)).clamp(min=1e-12)
+      r2 = (nearest_dsp_scale(r_opt.double() / step_out) * step_out).float()
+      q2 = gptq(K, H, r2)
+      e1 = (((K - q * r[:, None]) @ H) * (K - q * r[:, None])).sum(1)
+      e2 = (((K - q2 * r2[:, None]) @ H) * (K - q2 * r2[:, None])).sum(1)
+      better = e2 < e1
+      q = torch.where(better[:, None], q2, q)
+      r = torch.where(better, r2, r)
+    m.q, S, eff = q, (r.double() / step_out), q
   bias = bias + ((K - eff * r[:, None]) @ mean)
   m.S, m.step = S.float(), step_out
   m.e, m.m = split(S)
