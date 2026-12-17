@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Convert openpilot's driver monitoring ONNX model for the Hexagon DSP: compile_npu.py MODEL.onnx CALIBRATION.npz FOLDER
 
-The weights become 16-bit integers in a safetensors file; layout.py packs them into the memory layout of the DSP program.
-Also provides shared ONNX, GELU curve, matrix stream, and publish helpers for big/export.py.
+The weights become 16-bit integers in a safetensors file. tinygrad (extra/hexagon) packs them for the DSP program.
+Also provides the GELU curves for big/export.py.
 """
 import argparse
 import base64
@@ -13,8 +13,9 @@ from pathlib import Path
 
 import numpy as np
 
-import layout
-from layout import halves
+import modelfile
+
+FORMAT = '2'
 
 # ***** ONNX *****
 
@@ -138,10 +139,21 @@ def lut_vector(values):
   return v.reshape(-1)
 
 
-def segments(h, limit, unit):
-  """Base, slope and curve of h(u) on 64 segments"""
+def segment_values(h, limit, unit):
+  """Base, slope and curve of h(u) on 64 segments: (3, 64) integers"""
   c = np.stack([np.linalg.lstsq(BASIS, h((s + SEGMENT) * limit / 64) / unit, rcond=None)[0] for s in range(64)], 1)
-  return np.concatenate([lut_vector(np.round(r).astype(np.int64)) for r in c])
+  return np.round(c).astype(np.int64)
+
+
+def segments(h, limit, unit):
+  """The segments in vlut16 order"""
+  return np.concatenate([lut_vector(r) for r in segment_values(h, limit, unit)])
+
+
+def curve_values(h, limit):
+  """The curve of a floating-point layer: the segments (3, 64), the range and the unit"""
+  unit = np.abs(h(np.linspace(0, limit, 4097))).max() / 32000
+  return segment_values(h, limit, unit), limit, unit
 
 
 def curve(h, limit):
@@ -157,6 +169,17 @@ def curves():
 
 
 # ***** integer layers *****
+
+def halves(values):
+  """Channel parameters as halfword vectors: 32 channels, each for two sites"""
+  return np.repeat(np.asarray(values).reshape(-1, 32), 2, 1).astype(np.int64).astype(np.uint16)
+
+
+def depthwise_order(channels, outputs):
+  """Two outputs per channel: output tile 2c+m holds the outputs m of the input channels of tile c."""
+  times = outputs // channels
+  return np.arange(outputs) if times == 1 else np.arange(outputs).reshape(-1, 32, times).transpose(0, 2, 1).reshape(-1)
+
 
 LOW_CENTER, LOW_CODES = 2**27, 8192      # the low bytes of the weights add a correction around this sum, but at most at this output code
 
@@ -248,7 +271,7 @@ class Layers:
 
     self.record('depthwise', name, weight=q[:, 0].astype(np.int16), bias=bias.astype(np.float64), shift=shift.astype(np.int32),
                 zero=np.broadcast_to(np.asarray(zero_in, np.float64), channels).copy())
-    return layout.depthwise_order(channels, len(q))
+    return depthwise_order(channels, len(q))
 
   def gelu(self, name):
     """gelu(x) = max(x, 0) - h(|x|). The output step is half of the input step. The zero code leaves room for the negative lobe."""
@@ -266,8 +289,6 @@ class Layers:
 
 
 # ***** floating-point layers *****
-
-SLOT = 512 << 10     # one memory slot of the weight stream in the DSP program
 
 
 class Stream:
@@ -297,15 +318,14 @@ class Stream:
     self.program.append(('add', name))
 
 
-def pack(kind, magic, layers, stream, extra=()):
-  """The named tensors and the metadata of a model file. layout.small() makes the bytes for the DSP from them."""
+def pack(kind, layers, stream, extra=()):
+  """The named tensors and the metadata of a model file"""
   tensors = {**layers.tensors, **stream.tensors, 'curves': curves(), **dict(extra)}
   groups = [name for kind_, name in layers.program + stream.program if kind_ != 'raw']
   for name in groups:          # a name must not be the start of another one
     if any(other != name and other.startswith(name + '.') for other in groups):
       raise ValueError(f'The tensors of {name} would include the tensors of another layer')
-  meta = {'format': layout.FORMAT, 'kind': kind, 'magic': magic, 'slot': SLOT,
-          'program': {'layers': layers.program, 'stream': stream.program, 'extra': [k for k, _ in extra]}}
+  meta = {'format': FORMAT, 'kind': kind}
   return tensors, meta
 
 
@@ -367,7 +387,7 @@ def monitoring(w, calibration):
       full[row:row + len(b), col:col + a.shape[1]] = a
       row, col = row + len(b), col + a.shape[1] if i else 0
     stream.matrix(f'heads.{layer}', full, np.concatenate([b for _, b in blocks]))
-  return pack('monitoring', 0x314d4448, layers, stream), layers
+  return pack('monitoring', layers, stream), layers
 
 
 def rename(weights, names):
@@ -383,15 +403,13 @@ def convert(source, calibration):
   (tensors, meta), _ = monitoring(rename(weights, calibration['names']), calibration)
   slices = pickle.loads(base64.b64decode(metadata['output_slices']))
   meta |= {'source_sha256': source_sha256, 'output_slices': {k: [v.start, v.stop] for k, v in slices.items()}}
-  meta['dsp_sha256'] = hashlib.sha256(layout.small(tensors, meta)).hexdigest()
   return tensors, meta
 
 
 def publish(folder, name, tensors, meta):
-  """Write a model file to openpilot/selfdrive/npu/models and verify its DSP byte hash."""
+  """Write a model file to openpilot/selfdrive/npu/models"""
   path = Path(folder) / f'{name}.safetensors'
-  layout.write(path, tensors, meta)
-  layout.build(path)
+  modelfile.write(path, tensors, meta)
   print(f'{path}: {path.stat().st_size / 1e6:.1f} MB')
 
 
