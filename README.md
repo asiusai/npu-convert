@@ -15,7 +15,7 @@ python big/ranges.py
 python big/policy.py cuda:0
 python big/vision.py cuda:0
 python big/heads.py cuda:0
-python big/export.py big_driving_tinygrad.pkl ../openpilot/openpilot/selfdrive/npu/models
+python big/export.py ../openpilot/openpilot/selfdrive/npu/models
 ```
 
 Optional validation:

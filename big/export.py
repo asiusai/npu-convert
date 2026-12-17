@@ -1,4 +1,4 @@
-"""Write big.safetensors, the quantized big driving model: export.py big_driving_tinygrad.pkl FOLDER
+"""Write big.safetensors, the quantized big driving model: export.py FOLDER
 
 Needs weights.pt, vision.pt, policy.pt and heads.pt. FOLDER is openpilot/selfdrive/npu/models.
 Each tensor is a quantized value of one layer, under the layer name, in natural order: matrices (outputs, inputs),
@@ -16,7 +16,7 @@ Tensors of a layer NAME:
   final       NAME.weight int16 (outputs, inputs), NAME.step, NAME.bias: the 16-bit output layers
 """
 
-import hashlib, json, sys
+import sys
 from pathlib import Path
 import numpy as np
 import torch
@@ -180,7 +180,7 @@ def policy(f, P, w, heads):
     f.add(name + '.scale', f32(W(name + '.scale')))
 
 
-def main(source, folder):
+def main(folder):
   load = lambda name: torch.load(name, map_location='cpu', weights_only=False)
   V, P = load('vision.pt'), load('policy.pt')
   if not torch.allclose(V['feature_step'], P['feature_step'], rtol=1e-6):
@@ -188,8 +188,7 @@ def main(source, folder):
   f = File()
   vision(f, V)
   policy(f, P, load('weights.pt'), load('heads.pt'))
-  meta = {'format': FORMAT, 'kind': 'big', 'source_sha256': hashlib.sha256(Path(source).read_bytes()).hexdigest(),
-          'output_slices': {k: list(v) for k, v in SLICES.items()}}
+  meta = {'format': FORMAT, 'kind': 'big', 'output_slices': {k: list(v) for k, v in SLICES.items()}}
   path = Path(folder) / 'big.safetensors'
   modelfile.write(path, f.tensors, meta)
   print(f'{path}: {len(f.tensors)} tensors, {path.stat().st_size / 2**20:.1f} MiB')

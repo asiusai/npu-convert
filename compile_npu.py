@@ -402,7 +402,7 @@ def convert(source, calibration):
   weights, _, _, metadata = read_onnx(source)
   (tensors, meta), _ = monitoring(rename(weights, calibration['names']), calibration)
   slices = pickle.loads(base64.b64decode(metadata['output_slices']))
-  meta |= {'source_sha256': source_sha256, 'output_slices': {k: [v.start, v.stop] for k, v in slices.items()}}
+  meta |= {'output_slices': {k: [v.start, v.stop] for k, v in slices.items()}}
   return tensors, meta
 
 
